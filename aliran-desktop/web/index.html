@@ -20,7 +20,20 @@ html,body{height:100%;margin:0}
 body{font:13px/1.45 Inter,system-ui,-apple-system,Segoe UI,sans-serif;color:var(--ink);background:var(--bg);overflow:hidden}
 button,input,select,textarea{font:inherit;color:inherit}
 .ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
-#app{display:grid;grid-template-rows:auto auto 1fr;height:100vh}
+#app{display:grid;grid-template-rows:auto auto auto 1fr;height:100vh}
+#tabs{display:flex;align-items:flex-end;gap:2px;padding:5px 8px 0;background:#e6e9ef;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:thin;min-height:0}
+#tabs.off{display:flex;height:0;padding:0;border:0;overflow:hidden}
+.tab{display:flex;align-items:center;gap:6px;height:32px;padding:0 6px 0 12px;max-width:230px;min-width:110px;background:#d8dce4;border:1px solid transparent;border-bottom:0;border-radius:8px 8px 0 0;font-size:13px;color:#3b4150;cursor:pointer;flex:none;user-select:none}
+.tab:hover{background:#cfd4de}
+.tab.on{background:#fff;border-color:var(--line);color:#111;font-weight:600;position:relative;top:1px}
+.tab .tic{width:16px;height:16px;flex:none;color:#d93a2b}.tab .tic .ic{width:16px;height:16px;display:block}
+.tab .tnm{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tab .tdot{width:7px;height:7px;border-radius:50%;background:#d93a2b;flex:none}
+.tab .tx{width:22px;height:22px;border:0;border-radius:5px;background:transparent;cursor:pointer;color:#555;font-size:16px;line-height:1;display:grid;place-items:center;flex:none}
+.tab .tx:hover{background:rgba(0,0,0,.1)}
+.tab.drag{opacity:.5}
+#tabAdd{width:30px;height:28px;border:0;border-radius:6px;background:transparent;cursor:pointer;font-size:20px;color:#444;flex:none;margin-bottom:2px}
+#tabAdd:hover{background:#d8dce4}
 
 /* Top bar */
 #top{display:flex;align-items:center;gap:4px;padding:7px 10px;background:var(--ink);color:#e9ecf3;min-width:0;overflow-x:auto;scrollbar-width:none}
@@ -448,6 +461,7 @@ body.fmton #alltools{display:none}
     <div class="seg"><button id="mEdit" class="on">Edit</button><button id="mConv">Convert</button><button id="mOrg">Organize</button></div>
     <button class="tb icon" id="bTools" title="All tools"></button>
   </header>
+  <div id="tabs" class="off"></div>
   <nav id="ribbon">
     <div class="edit-only" id="toolBtns"></div>
     <div class="rsep edit-only"></div>
@@ -1521,9 +1535,82 @@ S.target = null; // where instant Save writes: {type:'handle', handle, name} | {
 function updTitle() {
   const nm = S.pages.length ? (S.target ? S.target.name : safeName(S.name) + '.pdf') : '';
   document.title = (S.dirty ? '• ' : '') + (nm ? nm + ' — ' : '') + 'Aliran PDF';
+  if (typeof renderTabs === 'function' && TABS.length) renderTabs();
   const b = $('#bSave'); if (b) b.title = S.target ? `Save to ${S.target.name} (Ctrl+S)` : 'Save (Ctrl+S)';
 }
 function setTarget(t) { S.target = t; updTitle(); }
+
+/* ================= Tabs: several documents in one window ================= */
+const DOCKEYS = ['docs', 'pages', 'sel', 'anchor', 'cur', 'zoom', 'fit', 'selA', 'history', 'future', 'meta', 'name', 'hits', 'hitIdx', 'target', 'protect', 'pendingSnap'];
+const TABS = [{ id: 'tab0', st: null }]; let TAB = 0;
+function freshDoc() { const z = (typeof prefs === 'function' && prefs().zoom) || 'fitw'; return { docs: new Map(), pages: [], sel: new Set(), anchor: null, cur: 0, zoom: 1, fit: z === 'fitp' ? 'page' : z === 'fitw' ? 'width' : null, selA: null, history: [], future: [], meta: { title: '', author: '', subject: '', keywords: '' }, name: 'document', hits: [], hitIdx: -1, target: null, protect: null, pendingSnap: null, dirty: false, scroll: 0 }; }
+function saveTab() {
+  const t = TABS[TAB]; if (!t) return;
+  const st = {}; for (const k of DOCKEYS) st[k] = S[k];
+  st.dirty = S.dirty; const v = $('#viewer'); st.scroll = v ? v.scrollTop : 0; st.scrollL = v ? v.scrollLeft : 0;
+  t.st = st;
+}
+function loadTab(t) {
+  const st = t.st || freshDoc();
+  for (const k of DOCKEYS) S[k] = st[k];
+  S.editing = null; S.tsel = null; S.dirty = st.dirty; t.st = null;
+  afterStructure();
+  if (S.pages.length) { if (S.fit) applyFit(); else setZoom(S.zoom || 1); }
+  const v = $('#viewer'); requestAnimationFrame(() => { v.scrollTop = st.scroll || 0; v.scrollLeft = st.scrollL || 0; requestRender(); });
+}
+function leaveTab() { finishEdit(); clearTextSel(); if ($('#search').classList.contains('open')) closeSearch(); closeMenus(); }
+function newTab() { leaveTab(); saveTab(); TABS.push({ id: uid(), st: null }); TAB = TABS.length - 1; loadTab(TABS[TAB]); renderTabs(); }
+function switchTab(i) { if (i === TAB || !TABS[i]) return; leaveTab(); saveTab(); TAB = i; loadTab(TABS[i]); renderTabs(); }
+const tabDirty = i => i === TAB ? S.dirty : !!(TABS[i].st && TABS[i].st.dirty);
+const anyDirty = () => TABS.some((t, i) => tabDirty(i));
+const tabName = i => { const st = i === TAB ? S : TABS[i].st || {}; return !st.pages || !st.pages.length ? 'Home' : st.target ? st.target.name : safeName(st.name || 'document') + '.pdf'; };
+async function closeTab(i = TAB) {
+  if (!TABS[i]) return;
+  if (tabDirty(i)) {
+    if (i !== TAB) switchTab(i);
+    if (!(await confirmBox('Close ' + tabName(i) + '?', 'This document has unsaved changes that will be lost.', 'Close without saving'))) return;
+  }
+  if (TABS.length === 1) { leaveTab(); TABS[0] = { id: uid(), st: null }; loadTab(TABS[0]); renderTabs(); return; }
+  if (i === TAB) { leaveTab(); TABS.splice(i, 1); TAB = Math.min(i, TABS.length - 1); loadTab(TABS[TAB]); }
+  else { TABS.splice(i, 1); if (i < TAB) TAB--; }
+  renderTabs();
+}
+function renderTabs() {
+  const bar = $('#tabs'); if (!bar) return;
+  if (!TABS.length) TABS.push({ id: uid(), st: null });
+  const show = TABS.length > 1 || S.pages.length > 0;
+  bar.classList.toggle('off', !show);
+  if (!show) { bar.replaceChildren(); return; }
+  bar.replaceChildren(...TABS.map((t, i) => {
+    const el = h('div', { class: 'tab' + (i === TAB ? ' on' : ''), title: tabName(i), draggable: 'true' },
+      h('span', { class: 'tic', html: icon('doc') }), h('span', { class: 'tnm' }, tabName(i)),
+      tabDirty(i) ? h('span', { class: 'tdot', title: 'Unsaved changes' }) : null,
+      h('button', { class: 'tx', title: 'Close tab (Ctrl+W)', html: '&times;', onclick: e => { e.stopPropagation(); closeTab(i); } }));
+    el.addEventListener('pointerdown', e => { if (e.button === 0 && !e.target.closest('.tx')) switchTab(i); });
+    el.addEventListener('auxclick', e => { if (e.button === 1) { e.preventDefault(); closeTab(i); } });
+    el.addEventListener('dragstart', e => { e.dataTransfer.setData('text/aliran-tab', String(i)); el.classList.add('drag'); });
+    el.addEventListener('dragend', () => el.classList.remove('drag'));
+    el.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('text/aliran-tab')) e.preventDefault(); });
+    el.addEventListener('drop', e => {
+      const from = +e.dataTransfer.getData('text/aliran-tab'); if (isNaN(from) || from === i || !e.dataTransfer.types.includes('text/aliran-tab')) return;
+      e.preventDefault(); e.stopPropagation();
+      const cur = TABS[TAB]; const [m] = TABS.splice(from, 1); TABS.splice(i, 0, m); TAB = TABS.indexOf(cur); renderTabs();
+    });
+    return el;
+  }), h('button', { id: 'tabAdd', title: 'Open a file in a new tab (Ctrl+O)', onclick: () => pickOpen() }, '+'));
+  const on = bar.querySelector('.tab.on'); if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+// Open each file in its own tab (re-using the current tab when it is empty). list: [{file, target}]
+async function openInTabs(list) {
+  for (const it of list) {
+    if (it.target && it.target.type === 'path') { const j = TABS.findIndex((t, i) => { const tg = i === TAB ? S.target : t.st && t.st.target; return tg && tg.type === 'path' && tg.i === it.target.i; }); if (j >= 0) { switchTab(j); continue; } }
+    const made = S.pages.length > 0; if (made) newTab();
+    await handleFiles([it.file], { replace: true });
+    if (!S.pages.length) { if (made) await closeTab(TAB); continue; }
+    if (it.target) setTarget(it.target);
+  }
+  renderTabs();
+}
 const pageById = id => S.pages.find(p => p.id === id);
 const pvById = id => document.querySelector(`#pages .pv[data-id="${id}"]`);
 const CSSFAM = { Helvetica: 'Helvetica, Arial, "Liberation Sans", sans-serif', Times: '"Times New Roman", Times, "Liberation Serif", serif', Courier: '"Courier New", Courier, "Liberation Mono", monospace' };
@@ -1797,20 +1884,19 @@ function openPicker(mode) {
   fi.click();
 }
 async function pickOpen() {
-  if (S.pages.length && S.dirty && !(await confirmBox('Open another file?', 'Your current document has unsaved changes that will be lost.', 'Open file'))) return;
   if (LOCAL && window.showOpenFilePicker) {
     let hs;
     try { hs = await window.showOpenFilePicker({ multiple: true, types: [{ description: 'PDF and images', accept: { 'application/pdf': ['.pdf'], 'image/*': ['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.tif', '.tiff'] } }] }); }
     catch (e) { if (e && e.name === 'AbortError') return; console.warn(e); openPicker('replace'); return; }
-    const files = await Promise.all(hs.map(x => x.getFile()));
-    await handleFiles(files, { replace: true });
-    if (hs.length === 1 && /\.pdf$/i.test(hs[0].name) && S.pages.length) setTarget({ type: 'handle', handle: hs[0], name: hs[0].name });
+    const list = await Promise.all(hs.map(async x => ({ file: await x.getFile(), target: /\.pdf$/i.test(x.name) ? { type: 'handle', handle: x, name: x.name } : null })));
+    await openInTabs(list);
     hs.filter(x => /\.pdf$/i.test(x.name)).forEach(addRecentHandle);
     return;
   }
   openPicker('replace');
 }
 function newBlank() {
+  if (S.pages.length) newTab();
   S.pages = [{ id: uid(), kind: 'blank', w: 595.28, h: 841.89, rot: 0, annots: [] }];
   S.history = []; S.future = []; S.name = 'untitled'; S.sel.clear(); S.target = null; S.dirty = false; afterStructure(); applyFit();
 }
@@ -1893,6 +1979,8 @@ function markCurrent(scrollThumb) {
   $('#pageIn').value = S.pages.length ? S.cur + 1 : 0;
   $$('.th.cur').forEach(t => t.classList.remove('cur'));
   const p = S.pages[S.cur]; if (!p) return;
+  // The red frame follows the page you are reading (unless several pages were picked on purpose)
+  if (S.mode === 'edit' && S.sel.size <= 1 && !S.sel.has(p.id)) { S.sel.clear(); S.sel.add(p.id); S.anchor = p.id; refreshThumbSel(); }
   const t = document.querySelector(`#thumbs .th[data-id="${p.id}"]`);
   if (t) { t.classList.add('cur'); if (scrollThumb) { const tb = $('#thumbs'); const tr = t.getBoundingClientRect(), br = tb.getBoundingClientRect(); if (tr.top < br.top || tr.bottom > br.bottom) tb.scrollTop += tr.top - br.top - br.height / 2 + tr.height / 2; } }
 }
@@ -2621,7 +2709,7 @@ function afterStructure() {
   if (S.selA && !ids.has(S.selA.pid)) S.selA = null;
   S.cur = clamp(S.cur, 0, Math.max(0, S.pages.length - 1));
   document.body.classList.toggle('empty', !S.pages.length);
-  rebuildViewer(); rebuildThumbs(); updateInfo(); updUndo(); drawHits(); syncProps();
+  rebuildViewer(); rebuildThumbs(); updateInfo(); updUndo(); drawHits(); syncProps(); renderTabs();
 }
 
 /* ================= Search ================= */
@@ -3772,7 +3860,15 @@ async function runConvert(fmt) {
   const base = safeName(S.name.replace(/\.pdf$/i, ''));
   busy(`Converting to ${F.name}…`);
   let res;
-  try {
+  try { res = await convertData(fmt); } catch (e) { unbusy(); console.error(e); toast('Conversion failed: ' + (e.message || e), 'err'); return; }
+  unbusy();
+  if (res instanceof Uint8Array) await saveFile(`${base}.${F.ext}`, res);
+  else if (res.single) await saveFile(`${base}.${F.ext}`, res.single);
+  else await deliver(res.files, `${base}_${fmt}.zip`);
+}
+async function convertData(fmt) {
+  let res;
+  {
     switch (fmt) {
       case 'docx': res = await toDocx(); break;
       case 'doc': case 'rtf': res = await toRtf(); break;
@@ -3786,12 +3882,10 @@ async function runConvert(fmt) {
       case 'jpeg': case 'png': case 'tiff': res = await toImages(fmt); break;
       case 'ps': res = await toPostScript(false); break;
       case 'eps': res = await toPostScript(true); break;
+      default: throw new Error('Unknown format ' + fmt);
     }
-  } catch (e) { unbusy(); console.error(e); toast('Conversion failed: ' + (e.message || e), 'err'); return; }
-  unbusy();
-  if (res instanceof Uint8Array) await saveFile(`${base}.${F.ext}`, res);
-  else if (res.single) await saveFile(`${base}.${F.ext}`, res.single);
-  else await deliver(res.files, `${base}_${fmt}.zip`);
+  }
+  return res;
 }
 
 /* ---------- Compress ---------- */
@@ -3800,8 +3894,10 @@ async function compressPdf(level) {
   const before = await buildPdf(S.pages);
   const doc = await L.PDFDocument.load(before, { ignoreEncryption: true, updateMetadata: false }), ctx = doc.context, N = n => L.PDFName.of(n);
   let done = 0, seen = 0;
+  const masks = new Set();
+  for (const [, obj] of ctx.enumerateIndirectObjects()) { const d0 = obj && obj.dict; if (d0 instanceof L.PDFDict) for (const k of ['SMask', 'Mask']) { const v = d0.get(N(k)); if (v instanceof L.PDFRef) masks.add(v.tag); } }
   for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
-    if (!(obj instanceof L.PDFRawStream)) continue;
+    if (!(obj instanceof L.PDFRawStream) || masks.has(ref.tag)) continue;
     const d = obj.dict; if (d.lookup(N('Subtype')) !== N('Image') || d.lookup(N('ImageMask'))) continue;
     const W = d.lookup(N('Width')), H = d.lookup(N('Height')); if (!W || !H) continue;
     const w = W.asNumber(), hgt = H.asNumber(), raw = obj.getContents(); seen++;
@@ -3828,8 +3924,19 @@ async function compressPdf(level) {
     for (const k of ['SMask', 'Intent', 'Interpolate']) { const v = d.get(N(k)); if (v) ns.dict.set(N(k), v); }
     ctx.assign(ref, ns); done++;
   }
+  // remove objects that nothing refers to any more (old images, deleted pages, leftovers)
+  const reach = new Set(), stack = [ctx.trailerInfo.Root, ctx.trailerInfo.Info].filter(Boolean);
+  while (stack.length) {
+    const o = stack.pop(); if (!o) continue;
+    if (o instanceof L.PDFRef) { if (reach.has(o.tag)) continue; reach.add(o.tag); stack.push(ctx.lookup(o)); }
+    else if (o instanceof L.PDFDict) { for (const [, v] of o.entries()) stack.push(v); }
+    else if (o instanceof L.PDFArray) { for (let i = 0; i < o.size(); i++) stack.push(o.get(i)); }
+    else if (o.dict instanceof L.PDFDict) stack.push(o.dict);
+  }
+  let pruned = 0;
+  for (const [ref] of ctx.enumerateIndirectObjects()) if (!reach.has(ref.tag)) { ctx.delete(ref); pruned++; }
   const after = await doc.save({ useObjectStreams: true });
-  return { before: before.length, after: after.length, bytes: after.length < before.length ? after : before, images: done, seen };
+  return { pruned, before: before.length, after: after.length, bytes: after.length < before.length ? after : before, images: done, seen };
 }
 function openCompress() {
   if (!S.pages.length) { toast('Open a PDF first'); return; }
@@ -3927,7 +4034,7 @@ function setupConvert() {
 }
 
 /* ================= Main menu (Acrobat-style) ================= */
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.11.1';
 const APP_OWNER = 'Kamil';
 function prefs() { try { return JSON.parse(localStorage.getItem('aliran.prefs') || '{}'); } catch (e) { return {}; } }
 function setPrefs(p) { try { localStorage.setItem('aliran.prefs', JSON.stringify(p)); } catch (e) { } }
@@ -4045,6 +4152,9 @@ function menuItems() {
     ] },
     { label: 'Window', sub: [
       { label: 'New window', act: newWindow, dis: !LOCAL },
+      { label: 'Close tab', key: 'Ctrl+W', act: () => closeTab() },
+      { label: 'Next tab', key: 'Ctrl+Tab', act: () => TABS.length > 1 && switchTab((TAB + 1) % TABS.length), dis: TABS.length < 2 },
+      { label: 'Previous tab', key: 'Ctrl+Shift+Tab', act: () => TABS.length > 1 && switchTab((TAB + TABS.length - 1) % TABS.length), dis: TABS.length < 2 },
       { label: 'Close window', act: closeWindow },
     ] },
     { label: 'Help', sub: [
@@ -4087,22 +4197,30 @@ async function recentMenu() {
 }
 async function confirmDiscard() { return !(S.pages.length && S.dirty) || await confirmBox('Open another file?', 'Your current document has unsaved changes that will be lost.', 'Open file'); }
 async function openRecentHandle(hd) {
-  if (!(await confirmDiscard())) return;
   try {
+    const j = TABS.findIndex((t, i) => { const tg = i === TAB ? S.target : t.st && t.st.target; return tg && tg.type === 'handle' && tg.handle === hd; });
+    if (j >= 0) { switchTab(j); return; }
     let perm = await hd.queryPermission({ mode: 'readwrite' });
     if (perm !== 'granted') perm = await hd.requestPermission({ mode: 'readwrite' });
     if (perm !== 'granted') { toast('Permission to open the file was not given', 'err'); return; }
     const f = await hd.getFile();
-    await handleFiles([f], { replace: true });
-    if (S.pages.length) { setTarget({ type: 'handle', handle: hd, name: hd.name }); addRecentHandle(hd); }
+    await openInTabs([{ file: f, target: { type: 'handle', handle: hd, name: hd.name } }]);
+    if (S.pages.length) addRecentHandle(hd);
   } catch (e) { toast(`Could not open ${hd.name} — it may have been moved or deleted`, 'err'); }
 }
 async function openRecentPath(i) {
-  if (!(await confirmDiscard())) return;
   const r = await api('/api/recent/open?i=' + i);
-  const b = await (await fetch('/api/file?i=' + r.idx)).blob();
-  await handleFiles([new File([b], r.name, { type: /\.pdf$/i.test(r.name) ? 'application/pdf' : b.type })], { replace: true });
-  if (S.pages.length && /\.pdf$/i.test(r.name)) setTarget({ type: 'path', i: r.idx, name: r.name });
+  await openPathFiles([{ i: r.idx, name: r.name }]);
+}
+async function openPathFiles(args) { // files the desktop launcher knows by index
+  const list = [];
+  for (const a of args) {
+    const open = TABS.findIndex((t, k) => { const tg = k === TAB ? S.target : t.st && t.st.target; return tg && tg.type === 'path' && tg.i === a.i; });
+    if (open >= 0) { list.push({ file: null, target: { type: 'path', i: a.i, name: a.name } }); continue; }
+    const b = await (await fetch('/api/file?i=' + a.i)).blob();
+    list.push({ file: new File([b], a.name, { type: /\.pdf$/i.test(a.name) ? 'application/pdf' : b.type }), target: /\.pdf$/i.test(a.name) ? { type: 'path', i: a.i, name: a.name } : null });
+  }
+  await openInTabs(list);
 }
 
 /* ---- Clipboard: cut / copy / paste markups and images ---- */
@@ -4150,8 +4268,7 @@ async function pasteFromMenu() {
 async function pdfFromClipboard() {
   let b = null; try { b = await readClipboardImage(); } catch (e) { }
   if (!b) { toast('There is no image on the clipboard. Copy a screenshot or picture first.', 'err'); return; }
-  if (!(await confirmDiscard())) return;
-  await handleFiles([new File([b], 'Clipboard image.png', { type: b.type })], { replace: true });
+  await openInTabs([{ file: new File([b], 'Clipboard image.png', { type: b.type }) }]);
 }
 
 /* ---- Other menu actions ---- */
@@ -4182,13 +4299,13 @@ async function exportText() {
 function toggleFullscreen() { try { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); } catch (e) { toast('Full screen is not available here'); } }
 async function newWindow() { if (!LOCAL) return; try { await api('/api/newwindow'); } catch (e) { toast(e.message, 'err'); } }
 async function closeWindow() {
-  if (S.dirty && !(await confirmBox('Close this window?', 'You have unsaved changes that will be lost.', 'Close without saving'))) return;
-  S.dirty = false; window.close();
+  if (anyDirty() && !(await confirmBox('Close this window?', 'You have unsaved changes that will be lost.', 'Close without saving'))) return;
+  S.dirty = false; TABS.forEach(t => { if (t.st) t.st.dirty = false; }); window.close();
   setTimeout(() => toast('Close the window with the × button at the top right'), 400);
 }
 async function exitApp() {
-  if (S.dirty && !(await confirmBox('Exit Aliran PDF?', 'You have unsaved changes that will be lost.', 'Exit without saving'))) return;
-  S.dirty = false;
+  if (anyDirty() && !(await confirmBox('Exit Aliran PDF?', 'Some documents have unsaved changes that will be lost.', 'Exit without saving'))) return;
+  S.dirty = false; TABS.forEach(t => { if (t.st) t.st.dirty = false; });
   if (LOCAL) { try { await fetch('/api/exit', { method: 'POST' }); } catch (e) { } }
   if (ANDROID) { window.AliranAndroid.exit(); return; }
   window.close();
@@ -4302,8 +4419,95 @@ async function quickSave() {
     modal({ title: 'Could not save', body: h('p', {}, msg), actions: [{ label: 'Cancel' }, { label: 'Save As…', primary: true, onClick: () => { setTimeout(saveAs, 0); } }] });
   } finally { unbusy(); }
 }
+const SAVE_TYPES = [
+  { id: 'pdf', name: 'Adobe PDF Files (*.pdf)', ext: ['pdf'] },
+  { id: 'pdfopt', name: 'Adobe PDF Files, Optimized (*.pdf)', ext: ['pdf'] },
+  { id: 'eps', name: 'Encapsulated PostScript (*.eps)', ext: ['eps'] },
+  { id: 'xlsx', name: 'Excel Workbook (*.xlsx)', ext: ['xlsx'] },
+  { id: 'html', name: 'HTML (*.html, *.htm)', ext: ['html', 'htm'] },
+  { id: 'jpeg', name: 'JPEG (*.jpg, *.jpeg, *.jpe)', ext: ['jpg', 'jpeg', 'jpe'] },
+  { id: 'png', name: 'PNG (*.png)', ext: ['png'] },
+  { id: 'ps', name: 'PostScript (*.ps)', ext: ['ps'] },
+  { id: 'pptx', name: 'PowerPoint Presentation (*.pptx)', ext: ['pptx'] },
+  { id: 'rtf', name: 'Rich Text Format (*.rtf)', ext: ['rtf'] },
+  { id: 'txta', name: 'Text (Accessible) (*.txt)', ext: ['txt'] },
+  { id: 'txt', name: 'Text (Plain) (*.txt)', ext: ['txt'] },
+  { id: 'tiff', name: 'TIFF (*.tif, *.tiff)', ext: ['tif', 'tiff'] },
+  { id: 'doc', name: 'Word 97-2003 Document (*.doc)', ext: ['doc'] },
+  { id: 'docx', name: 'Word Document (*.docx)', ext: ['docx'] },
+  { id: 'xml', name: 'XML 1.0 (*.xml)', ext: ['xml'] },
+  { id: 'xml2003', name: 'XML Spreadsheet 2003 (*.xml)', ext: ['xml'] },
+];
+const OPT_LEVELS = [['low', 'Low – best quality (pictures kept sharp)'], ['medium', 'Medium – recommended'], ['high', 'High – smallest file (pictures reduced more)']];
+function askOptimize() { // Acrobat-style "Optimized PDF" settings; resolves to a level or null
+  return new Promise(res => {
+    let lv = 'medium'; try { lv = localStorage.getItem('aliran.optLevel') || 'medium'; } catch (e) { }
+    const sel = h('select', { class: 'inp' }, OPT_LEVELS.map(([v, t]) => h('option', { value: v }, t))); sel.value = lv;
+    let done = false;
+    modal({
+      title: 'Optimized PDF', body: h('div', {}, fld('Reduce file size', sel),
+        h('ul', { class: 'hint' }, h('li', {}, 'Large pictures are re-saved at a lower resolution as JPEG.'), h('li', {}, 'Unused objects are removed and the file structure is packed tighter.'), h('li', {}, 'Text, lines and drawings stay sharp and searchable.'))),
+      onClose: () => { if (!done) res(null); },
+      actions: [{ label: 'Cancel' }, { label: 'OK', primary: true, onClick: () => { done = true; try { localStorage.setItem('aliran.optLevel', sel.value); } catch (e) { } res(sel.value); } }]
+    });
+  });
+}
+const mbStr = n => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+// Build the bytes for a Save As type. Returns { single } or { files:[{name,data}] } plus info.
+async function saveTypeData(t, opts = {}) {
+  if (t.id === 'pdf') return { single: await finalizeBytes(await buildPdf(S.pages, opts.flatten === false ? { flatten: false } : undefined)), pdf: true };
+  if (t.id === 'pdfopt') {
+    busy('Optimizing PDF…');
+    const r = await compressPdf(opts.level || 'medium');
+    return { single: await finalizeBytes(r.bytes), pdf: true, info: r };
+  }
+  if (!window.JSZip && ['docx', 'xlsx', 'pptx'].includes(t.id)) throw new Error('The converter is still loading, try again in a moment');
+  busy(`Saving as ${t.name.replace(/ \(.*$/, '')}…`);
+  const r = await convertData(t.id);
+  return r instanceof Uint8Array ? { single: r } : r;
+}
+function pageFileNames(base, files, ext) { return files.length === 1 ? [`${base}.${ext}`] : files.map((f, i) => `${base}_Page_${i + 1}.${ext}`); }
+function optToast(name, info) {
+  if (!info) return 'Saved ' + name;
+  const pct = Math.round((1 - info.after / info.before) * 100);
+  return info.after < info.before ? `Saved ${name} – ${mbStr(info.before)} → ${mbStr(info.after)} (${pct}% smaller)` : `Saved ${name} – it was already compact (${mbStr(info.before)})`;
+}
 async function saveAs() {
   if (!S.pages.length) return; finishEdit();
+  if (LOCAL) {
+    let dlg;
+    try {
+      const base = (S.target ? S.target.name : safeName(S.name) + '.pdf').replace(/\.pdf$/i, '');
+      let idx = 1; try { idx = +(localStorage.getItem('aliran.saveType') || 1); } catch (e) { }
+      if (!(idx >= 1 && idx <= SAVE_TYPES.length)) idx = 1;
+      const r = await fetch('/api/savedialog', { method: 'POST', body: JSON.stringify({ name: base, idx: S.target && S.target.type === 'path' ? S.target.i : -1, filters: SAVE_TYPES.map(t => ({ name: t.name, ext: t.ext })), index: idx }) });
+      if (r.status === 404) throw new Error('no dialog');
+      dlg = await r.json();
+    } catch (e) { console.warn(e); return saveAsBrowser(); }
+    if (dlg.error) { toast(dlg.error, 'err'); return; }
+    if (dlg.cancel) return;
+    const t = SAVE_TYPES[dlg.filter - 1] || SAVE_TYPES[0];
+    try { localStorage.setItem('aliran.saveType', t.id === 'pdf' || t.id === 'pdfopt' ? String(dlg.filter) : '1'); } catch (e) { }
+    let level = null; if (t.id === 'pdfopt') { level = await askOptimize(); if (!level) return; }
+    busy('Saving…');
+    try {
+      const out = await saveTypeData(t, { level });
+      const write = async (name, data) => { const w = await fetch(`/api/savewrite?id=${dlg.id}${name ? '&name=' + encodeURIComponent(name) : ''}`, { method: 'POST', body: new Blob([data]) }); const j = await w.json(); if (j.error) throw new Error(j.error); return j; };
+      if (out.single) {
+        const j = await write('', out.single);
+        if (out.pdf) { const tg = { type: 'path', i: j.i, name: j.name }; S.name = j.name.replace(/\.pdf$/i, ''); setTarget(tg); S.dirty = false; }
+        toast(optToast(j.name, out.info));
+      } else {
+        const base = dlg.name.replace(/\.[^.]+$/, ''), ext = dlg.name.split('.').pop(), names = pageFileNames(base, out.files, ext);
+        for (let k = 0; k < out.files.length; k++) await write(names[k], out.files[k].data);
+        toast(out.files.length === 1 ? 'Saved ' + names[0] : `Saved ${out.files.length} files (${names[0]} …) in ${dlg.dir}`);
+      }
+    } catch (e) { console.error(e); toast('Could not save: ' + (e.message || e), 'err'); } finally { unbusy(); }
+    return;
+  }
+  openSave();
+}
+async function saveAsBrowser() {
   if (LOCAL && window.showSaveFilePicker) {
     let hd;
     try { hd = await window.showSaveFilePicker({ suggestedName: S.target ? S.target.name : safeName(S.name) + '.pdf', types: [{ description: 'PDF document', accept: { 'application/pdf': ['.pdf'] } }] }); }
@@ -4383,16 +4587,25 @@ function openSave() {
   const name = h('input', { class: 'inp', value: safeName(S.name) + '.pdf' });
   const hasForms = [...S.docs.values()].some(d => d.fields.length && S.pages.some(p => p.doc === d.id));
   const flat = h('input', { type: 'checkbox', checked: true });
-  const body = h('div', {}, fld('File name', name),
+  const type = h('select', { class: 'inp' }, SAVE_TYPES.map((t, i) => h('option', { value: i }, t.name)));
+  const lvl = h('select', { class: 'inp' }, OPT_LEVELS.map(([v, t]) => h('option', { value: v }, t))); lvl.value = 'medium';
+  const lvlRow = fld('Reduce file size', lvl); lvlRow.hidden = true;
+  type.onchange = () => {
+    const t = SAVE_TYPES[+type.value]; lvlRow.hidden = t.id !== 'pdfopt';
+    name.value = name.value.replace(/\.[a-z0-9]{2,4}$/i, '') + '.' + t.ext[0];
+  };
+  const body = h('div', {}, fld('File name', name), fld('Save as type', type), lvlRow,
     hasForms ? h('label', { class: 'chk' }, flat, 'Flatten form fields (make filled values permanent)') : null,
-    h('p', { class: 'hint' }, `${S.pages.length} page${S.pages.length > 1 ? 's' : ''}. Annotations, text and signatures are written into the PDF.`));
+    h('p', { class: 'hint' }, `${S.pages.length} page${S.pages.length > 1 ? 's' : ''}. Annotations, text and signatures are written into the file.`));
   modal({
-    title: 'Save PDF', body, actions: [{ label: 'Cancel' }, {
+    title: 'Save As', body, actions: [{ label: 'Cancel' }, {
       label: 'Save', primary: true, onClick: async () => {
-        let fn = safeName(name.value.replace(/\.pdf$/i, '')) + '.pdf';
-        busy('Building PDF…'); let bytes;
-        try { bytes = await finalizeBytes(await buildPdf(S.pages, { flatten: !hasForms || flat.checked })); } finally { unbusy(); }
-        await saveFile(fn, bytes);
+        const t = SAVE_TYPES[+type.value], base = safeName(name.value.replace(/\.[a-z0-9]{2,4}$/i, ''));
+        busy('Saving…'); let out;
+        try { out = await saveTypeData(t, { level: lvl.value, flatten: !hasForms || flat.checked }); }
+        catch (e) { toast('Could not save: ' + (e.message || e), 'err'); return; } finally { unbusy(); }
+        if (out.single) { await saveFile(base + '.' + t.ext[0], out.single); if (out.info) toast(optToast(base + '.pdf', out.info)); }
+        else { const names = pageFileNames(base, out.files, t.ext[0]); await deliver(out.files.map((f, k) => ({ name: names[k], data: f.data })), `${base}_${t.id}.zip`); }
       }
     }]
   });
@@ -5269,7 +5482,8 @@ function initUI() {
 
   $('#fileIn').onchange = e => {
     const mode = e.target.dataset.mode; const files = e.target.files; if (!files.length) return;
-    if (mode === 'replace' || mode === 'images') handleFiles(files, { replace: true });
+    if (mode === 'replace') openInTabs([...files].map(f => ({ file: f })));
+    else if (mode === 'images') { if (S.pages.length) newTab(); handleFiles(files, { replace: true }); }
     else if (mode === 'insert') handleFiles(files, { at: insertAt });
     else handleFiles(files, {});
   };
@@ -5306,15 +5520,19 @@ function initUI() {
   window.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
   window.addEventListener('drop', e => {
     document.body.classList.remove('dragging'); if (!e.dataTransfer.files.length) return; e.preventDefault();
-    const replace = !S.pages.length, files = [...e.dataTransfer.files];
-    let hp = null;
-    try { const it = e.dataTransfer.items && e.dataTransfer.items[0]; if (replace && files.length === 1 && it && it.getAsFileSystemHandle) hp = it.getAsFileSystemHandle(); } catch (er) { }
-    handleFiles(files, { replace }).then(async () => {
-      if (!hp || !/\.pdf$/i.test(files[0].name) || !S.pages.length) return;
-      try { const hd = await hp; if (hd && hd.kind === 'file') { setTarget({ type: 'handle', handle: hd, name: hd.name }); addRecentHandle(hd); } } catch (er) { }
-    });
+    if (e.target.closest && e.target.closest('#tabs .tab') && e.dataTransfer.types.includes('text/aliran-tab')) return;
+    const files = [...e.dataTransfer.files], items = [...(e.dataTransfer.items || [])];
+    const hps = files.map((f, k) => { try { const it = items[k]; return it && it.getAsFileSystemHandle ? it.getAsFileSystemHandle() : null; } catch (er) { return null; } });
+    const isPdf = f => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name);
+    const pdfs = files.map((f, k) => ({ f, hp: hps[k] })).filter(x => isPdf(x.f)), imgs = files.filter(f => !isPdf(f));
+    (async () => {
+      if (imgs.length) await handleFiles(imgs, { replace: !S.pages.length });
+      const list = [];
+      for (const x of pdfs) { let hd = null; try { hd = await x.hp; } catch (er) { } list.push({ file: x.f, target: hd && hd.kind === 'file' ? { type: 'handle', handle: hd, name: hd.name } : null }); }
+      if (list.length) { await openInTabs(list); list.forEach(x => x.target && addRecentHandle(x.target.handle)); }
+    })();
   });
-  window.addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', e => { if (anyDirty()) { e.preventDefault(); e.returnValue = ''; } });
 
   document.addEventListener('keydown', onKey);
   document.addEventListener('paste', onPaste);
@@ -5333,6 +5551,8 @@ function onKey(e) {
   const t = e.target, mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   const typing = t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName);
   if (mod && k === 'o') { e.preventDefault(); pickOpen(); return; }
+  if (mod && (k === 'w' || k === 'f4')) { e.preventDefault(); closeTab(); return; }
+  if (mod && (k === 'tab' || k === 'pagedown' || k === 'pageup')) { if (TABS.length > 1) { e.preventDefault(); const back = k === 'pageup' || (k === 'tab' && e.shiftKey); switchTab((TAB + (back ? TABS.length - 1 : 1)) % TABS.length); } return; }
   if (mod && k === 's') { e.preventDefault(); e.shiftKey ? saveAs() : quickSave(); return; }
   if (mod && k === 'f') { e.preventDefault(); openSearch(); return; }
   if (mod && !e.shiftKey && k === 'd') { e.preventDefault(); if (S.pages.length) openProps(); return; }
@@ -5385,13 +5605,14 @@ function onKey(e) {
       if (j.error) { toast('Could not open the file: ' + j.error, 'err'); return; }
       const bin = atob(j.b64), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
       const nm = j.name || 'document.pdf';
-      await handleFiles([new File([u8], nm, { type: /\.pdf$/i.test(nm) || u8[0] === 0x25 ? 'application/pdf' : (j.mime || '') })], { replace: !S.pages.length });
+      await openInTabs([{ file: new File([u8], nm, { type: /\.pdf$/i.test(nm) || u8[0] === 0x25 ? 'application/pdf' : (j.mime || '') }) }]);
     };
     window.aliranBack = () => { // Android back button: close what is open first, then ask before leaving unsaved work
       const m = $$('.mback'); if (m.length) { const x = m[m.length - 1].querySelector('.mhead .x'); if (x) x.click(); else m[m.length - 1].remove(); return true; }
       if ($('.mmenu')) { closeMenus(); return true; }
       if (S.editing) { finishEdit(); return true; }
       if (S.cvtOpen) { S.cvtOpen = false; syncCvt(); syncFmt(); return true; }
+      if (TABS.length > 1) { closeTab(); return true; }
       if (S.dirty) { exitApp(); return true; }
       return false;
     };
@@ -5410,12 +5631,20 @@ function onKey(e) {
     window.addEventListener('pagehide', () => { try { navigator.sendBeacon('/api/bye'); } catch (e) { } });
     try {
       const args = await (await fetch('/api/args?w=' + WIN)).json();
-      if (args.length) {
-        const files = await Promise.all(args.map(async a => { const b = await (await fetch('/api/file?i=' + a.i)).blob(); return new File([b], a.name, { type: /\.pdf$/i.test(a.name) ? 'application/pdf' : b.type }); }));
-        await handleFiles(files, { replace: true });
-        if (args.length === 1 && /\.pdf$/i.test(args[0].name) && S.pages.length) setTarget({ type: 'path', i: args[0].i, name: args[0].name });
-      }
+      if (args.length) await openPathFiles(args);
     } catch (e) { console.warn(e); }
+    // Files opened from Explorer while this window is running arrive here and open as tabs.
+    const focusMe = () => fetch(`/api/focus?w=${WIN}&t=${TOK}`, { method: 'POST' }).catch(() => { });
+    window.addEventListener('focus', focusMe); focusMe();
+    (async () => {
+      for (; ;) {
+        try {
+          const r = await fetch(`/api/events?w=${WIN}&t=${TOK}`); if (!r.ok) throw new Error(r.status);
+          const j = await r.json();
+          if (j.files && j.files.length) { await openPathFiles(j.files); try { window.focus(); } catch (e) { } }
+        } catch (e) { await new Promise(r => setTimeout(r, 3000)); }
+      }
+    })();
   }
 })();
 </script>

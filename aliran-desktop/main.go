@@ -51,15 +51,20 @@ func main() {
 	}
 	noBrowser := os.Getenv("ALIRAN_NO_BROWSER") != ""
 	logf("start %v", os.Args[1:])
-	if !noBrowser && handOff(startFiles) { // already running: that copy opens the window
-		return
+	release := func() {}
+	if !noBrowser {
+		release = startLock(startFiles) // already running: that copy opens the files as tabs
+		if release == nil {
+			bringToFront()
+			return
+		}
 	}
 	startIdx := []int{}
 	for _, a := range startFiles {
 		startIdx = append(startIdx, addFile(a))
 		go touchRecent(a)
 	}
-	wins[0] = &winState{files: startIdx}
+	wins[0] = &winState{files: startIdx, created: time.Now()}
 
 	sub, _ := fs.Sub(webFS, "web")
 	mux := http.NewServeMux()
@@ -91,6 +96,8 @@ func main() {
 	registerFontRoutes(mux)
 	go fontsOnce.Do(loadFonts) // scan installed fonts in the background
 	registerWindowRoutes(mux)
+	registerTabRoutes(mux)
+	registerSaveRoutes(mux)
 	mux.HandleFunc("/api/newwindow", func(w http.ResponseWriter, r *http.Request) {
 		go launchWindow(newWindow(nil))
 		writeJSON(w, map[string]any{"ok": true})
@@ -143,6 +150,7 @@ func main() {
 	baseURL = url
 	if !noBrowser {
 		writeInstance(ln.Addr().String())
+		release()
 		go launchWindow(0)
 	} else {
 		println(url)

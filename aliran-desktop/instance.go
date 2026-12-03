@@ -22,9 +22,19 @@ import (
 )
 
 type winState struct {
-	files []int
-	token string // the browser tab that owns this window
-	seen  time.Time
+	files    []int
+	token    string // the browser tab that owns this window
+	seen     time.Time
+	created  time.Time
+	served   bool  // the page has fetched its start-up files
+	queue    []int // files handed over later, opened by the page as tabs
+	wake     chan struct{}
+	polledAt time.Time // last time the page was waiting for /api/events
+	focusAt  time.Time
+}
+
+func (st *winState) live() bool {
+	return st.token != "" && (time.Since(st.polledAt) < 40*time.Second || time.Since(st.seen) < 25*time.Second)
 }
 
 var (
@@ -65,7 +75,7 @@ func newWindow(fileIdx []int) int {
 	defer winMu.Unlock()
 	id := nextWin
 	nextWin++
-	wins[id] = &winState{files: fileIdx}
+	wins[id] = &winState{files: fileIdx, created: time.Now()}
 	return id
 }
 
@@ -200,19 +210,128 @@ func registerWindowRoutes(mux *http.ServeMux) {
 				go touchRecent(p)
 			}
 		}
-		// Initial window still starting with exactly these files? Bring that one up instead of a second copy.
-		target := -1
+		// Open the files as tabs in the window the user used last. Only when no window is
+		// open (or still starting) does a new window appear.
+		mode := "tabs"
 		winMu.Lock()
-		if st := wins[0]; st != nil && st.token == "" && equalInts(st.files, idx) {
-			target = 0
+		var best *winState
+		bestID := -1
+		for id, st := range wins {
+			ok := st.live() || (st.token == "" && time.Since(st.created) < 45*time.Second)
+			if !ok {
+				continue
+			}
+			if best == nil || st.focusAt.After(best.focusAt) || (st.focusAt.Equal(best.focusAt) && id > bestID) {
+				best, bestID = st, id
+			}
+		}
+		if best != nil {
+			if !best.served {
+				best.files = append(best.files, idx...) // still starting: they load with the window
+			} else {
+				best.queue = append(best.queue, idx...)
+				if best.wake != nil {
+					select {
+					case best.wake <- struct{}{}:
+					default:
+					}
+				}
+			}
 		}
 		winMu.Unlock()
-		if target < 0 {
-			target = newWindow(idx)
+		if best == nil {
+			mode = "window"
+			go launchWindow(newWindow(idx))
 		}
-		go launchWindow(target)
-		writeJSON(w, map[string]any{"ok": true})
+		logf("hand-off: %d file(s) -> %s", len(idx), mode)
+		writeJSON(w, map[string]any{"ok": true, "mode": mode})
 	})
+}
+
+func registerTabRoutes(mux *http.ServeMux) {
+	// Long poll: the page waits here for files handed over by another launch.
+	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
+		touch()
+		id, _ := strconv.Atoi(r.URL.Query().Get("w"))
+		tok := r.URL.Query().Get("t")
+		winMu.Lock()
+		st := wins[id]
+		if st == nil || st.token != tok {
+			winMu.Unlock()
+			writeJSON(w, map[string]any{})
+			return
+		}
+		if st.wake == nil {
+			st.wake = make(chan struct{}, 1)
+		}
+		wake := st.wake
+		st.polledAt = time.Now()
+		winMu.Unlock()
+		if !hasQueue(id) {
+			select {
+			case <-wake:
+			case <-time.After(25 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		winMu.Lock()
+		q := st.queue
+		st.queue = nil
+		st.polledAt = time.Now()
+		winMu.Unlock()
+		list := []map[string]any{}
+		for _, i := range q {
+			if p, ok := fileAt(i); ok {
+				list = append(list, map[string]any{"name": filepath.Base(p), "i": i})
+			}
+		}
+		writeJSON(w, map[string]any{"files": list})
+	})
+	mux.HandleFunc("/api/focus", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.URL.Query().Get("w"))
+		winMu.Lock()
+		if st := wins[id]; st != nil && st.token == r.URL.Query().Get("t") {
+			st.focusAt = time.Now()
+		}
+		winMu.Unlock()
+		w.WriteHeader(204)
+	})
+}
+
+func hasQueue(id int) bool {
+	winMu.Lock()
+	defer winMu.Unlock()
+	st := wins[id]
+	return st != nil && len(st.queue) > 0
+}
+
+// startLock makes several copies launched at the same moment (Explorer opening many
+// selected PDFs) agree on one: the first creates the lock and starts, the others wait
+// for it and hand their file over. Returns a release function, or nil after a hand-off.
+func startLock(paths []string) func() {
+	lp := filepath.Join(appDir(), "starting.lock")
+	os.MkdirAll(appDir(), 0755)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if handOff(paths) {
+			return nil
+		}
+		f, err := os.OpenFile(lp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			fmt.Fprint(f, os.Getpid())
+			f.Close()
+			return func() { os.Remove(lp) }
+		}
+		if st, e := os.Stat(lp); e == nil && time.Since(st.ModTime()) > 20*time.Second {
+			os.Remove(lp) // left behind by a crash
+			continue
+		}
+		if time.Now().After(deadline) {
+			return func() {}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 func equalInts(a, b []int) bool {
@@ -231,6 +350,7 @@ func windowFiles(id int) []int {
 	winMu.Lock()
 	defer winMu.Unlock()
 	if st := wins[id]; st != nil {
+		st.served = true
 		return append([]int(nil), st.files...)
 	}
 	return nil
